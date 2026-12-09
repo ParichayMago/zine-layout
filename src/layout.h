@@ -53,10 +53,25 @@ Placement placement_zoom(Placement p, double factor, double ax, double ay);
 /* Keep a sliver of the photo on the spread so it cannot be lost. */
 Placement placement_clamp(Placement p, double img_aspect, const PageSize *page);
 
-/* Bring a photo edge lying within `reach` page units of a paper edge flush
- * with it, on the axes asked for. */
-Placement placement_snap(Placement p, double img_aspect, const PageSize *page, double reach,
-                         bool snap_x, bool snap_y);
+/* What a dragged photo has caught on, across the page. */
+typedef enum {
+    CATCH_NONE,
+    CATCH_FOLD_CENTRE,     /* the photo's centre on the fold */
+    CATCH_FOLD_LEFT_EDGE,  /* the photo's left edge on the fold */
+    CATCH_FOLD_RIGHT_EDGE, /* the photo's right edge on the fold */
+    CATCH_PAPER_LEFT,      /* the photo's left edge on the paper's left edge */
+    CATCH_PAPER_RIGHT,     /* the photo's right edge on the paper's right edge */
+} Catch;
+
+/* Bring the photo onto the nearest line it lies within reach of. Across the
+ * page those are the fold, for the photo's centre or either of its edges,
+ * and the paper's two outside edges, each for the photo edge on its side;
+ * down the page, the paper's top and bottom. Reaches are in page units, and
+ * a reach of zero leaves that axis alone. Of two lines equally near, the one
+ * listed first in Catch wins. `caught`, if given, reports what took hold
+ * across the page. */
+Placement placement_snap(Placement p, double img_aspect, const PageSize *page, double reach_x,
+                         double reach_y, Catch *caught);
 
 /* What one paper edge does to the photo. At most one of `cropped` and
  * `bare` is non-zero; anything too small to show at the page's display

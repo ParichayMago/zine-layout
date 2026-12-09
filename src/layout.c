@@ -160,22 +160,45 @@ Placement placement_clamp(Placement p, double img_aspect, const PageSize *page)
     return p;
 }
 
-Placement placement_snap(Placement p, double img_aspect, const PageSize *page, double reach,
-                         bool snap_x, bool snap_y)
+Placement placement_snap(Placement p, double img_aspect, const PageSize *page, double reach_x,
+                         double reach_y, Catch *caught)
 {
+    Rect r = placement_rect(p, img_aspect, page);
+    double half_w = p.height * img_aspect / 2, page_w = page->w / page->h;
+
+    /* In Catch order. `shift` is how far the photo would move, in page
+     * units; `cx` is where that puts it, given exactly so that a caught
+     * photo reads the same however it got there. */
+    const struct {
+        Catch what;
+        double shift, cx;
+    } lines[] = {
+        {CATCH_FOLD_CENTRE, -p.cx * page->h, 0},
+        {CATCH_FOLD_LEFT_EDGE, page->w - r.x0, half_w},
+        {CATCH_FOLD_RIGHT_EDGE, page->w - r.x1, -half_w},
+        {CATCH_PAPER_LEFT, -r.x0, half_w - page_w},
+        {CATCH_PAPER_RIGHT, 2 * page->w - r.x1, page_w - half_w},
+    };
+    /* A later line has to be nearer by more than rounding error to win:
+     * a photo exactly as wide as the spread is centred and flush at once. */
+    double slack = 1e-9 * page->h;
+    Catch what = CATCH_NONE;
+    double nearest = reach_x + slack;
+    for (size_t i = 0; i < sizeof lines / sizeof lines[0]; i++) {
+        if (fabs(lines[i].shift) < nearest - slack) {
+            nearest = fabs(lines[i].shift);
+            what = lines[i].what;
+            p.cx = lines[i].cx;
+        }
+    }
+    if (caught)
+        *caught = what;
+
     Crop c = placement_crop(p, img_aspect, page);
-    if (snap_x) {
-        if (fabs(c.left) < reach && fabs(c.left) <= fabs(c.right))
-            p.cx += c.left / page->h;
-        else if (fabs(c.right) < reach)
-            p.cx -= c.right / page->h;
-    }
-    if (snap_y) {
-        if (fabs(c.top) < reach && fabs(c.top) <= fabs(c.bottom))
-            p.cy += c.top / page->h;
-        else if (fabs(c.bottom) < reach)
-            p.cy -= c.bottom / page->h;
-    }
+    if (fabs(c.top) < reach_y && fabs(c.top) <= fabs(c.bottom))
+        p.cy += c.top / page->h;
+    else if (fabs(c.bottom) < reach_y)
+        p.cy -= c.bottom / page->h;
     return p;
 }
 

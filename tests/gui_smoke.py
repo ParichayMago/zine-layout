@@ -107,13 +107,18 @@ def is_warning(pixel):
     return pixel[0] > 200 and pixel[1] < 140 and pixel[2] < 140
 
 
+def is_caught(pixel):
+    return pixel[0] < 140 and pixel[1] > 230 and 150 < pixel[2] < 220
+
+
 def is_cropped(pixel):
     return abs(pixel[0] - CROPPED[0]) < 8 and abs(pixel[1] - CROPPED[1]) < 8 and pixel[2] < 100
 
 
 class Strip:
     """The readout strip as it appears in a screenshot. A rule across its
-    full width parts the four edge readings from the file line under them."""
+    full width parts the four edge readings from the file line under them.
+    The same screenshot says whether the fold is lit up as a catch."""
 
     def __init__(self, desk, shot_path):
         x0, width = desk.x0, desk.width
@@ -131,6 +136,10 @@ class Strip:
         self.edges = band(self.top, self.rule)
         self.file = band(self.rule + 1, self.bottom + 1)
         self.rows = (self.top, self.rule, self.bottom)
+        self.fold_lit = any(
+            sum(is_caught(at(x, y)) for y in range(desk.cy - 150, desk.cy + 150)) > 250
+            for x in range(desk.cx - 4, desk.cx + 5))
+        self.at = at
 
 
 def spread_geometry(desk, shot_path):
@@ -197,6 +206,100 @@ def check_strip(tmp):
         desk.quit()
 
 
+def slide(x0, x1, y):
+    """Move the pointer along row y from x0 to x1, a few pixels at a time."""
+    step = 3 if x1 > x0 else -3
+    for x in [*range(x0 + step, x1, step), x1]:
+        xdo("mousemove", x, y)
+        time.sleep(0.01)
+
+
+def check_centre_catches_fold(tmp):
+    """From Fill spread, dragged away and nearly back, the photo's centre
+    catches the fold: the fold lights up and the readings return to exactly
+    what they were, left equal to right. Alt lets go of it."""
+    shot = os.path.join(tmp, "catch.png")
+    for page in ("half-letter", "a5", "quarter-letter"):
+        with Desk("--page", page, "fixtures/portrait.png") as desk:
+            cx, cy = desk.cx, desk.cy
+            at_fill = Strip(desk, shot)
+            assert not at_fill.fold_lit, "the fold should only light up during a drag"
+
+            xdo("mousemove", cx, cy, "mousedown", 1)
+            slide(cx, cx + 150, cy)
+            away = Strip(desk, shot)
+            assert not away.fold_lit and away.edges != at_fill.edges, f"{page}: the photo didn't move"
+
+            slide(cx + 150, cx + 3, cy)
+            caught = Strip(desk, shot)
+            assert caught.fold_lit, f"{page}: the fold didn't light up 3px from centred"
+            assert caught.edges == at_fill.edges, f"{page}: the centre didn't catch the fold"
+
+            xdo("keydown", "alt")
+            loose = Strip(desk, shot)
+            assert not loose.fold_lit, f"{page}: Alt should let go of the fold"
+            assert loose.edges != at_fill.edges, f"{page}: Alt should leave the photo a hair off"
+            xdo("keyup", "alt")
+            assert Strip(desk, shot).fold_lit, f"{page}: letting go of Alt should catch again"
+
+            xdo("mouseup", 1)
+            released = Strip(desk, shot)
+            assert not released.fold_lit, f"{page}: the fold stayed lit after the drag"
+            assert released.edges == at_fill.edges, f"{page}: the photo moved on release"
+            desk.quit()
+
+
+def check_edge_catches_fold(tmp):
+    """Shrunk to just wider than one page and dragged left, the photo's right
+    edge catches the fold: it sits on the left page with a sliver hanging off
+    the left edge and the right page bare. Dragged on until its left edge
+    catches the paper's edge instead, the fold stays unlit."""
+    shot = os.path.join(tmp, "edge.png")
+    with Desk("fixtures/portrait.png") as desk:
+        cx, cy = desk.cx, desk.cy
+        xdo("mousemove", cx, cy)
+        for _ in range(9):
+            xdo("click", 5)
+        at = Strip(desk, shot).at
+        paper = [x for x in range(desk.x0, desk.x0 + desk.width) if is_paper(at(x, cy))]
+        left, right = paper[0], paper[-1]
+        fold = (left + right + 1) // 2
+        page = fold - left
+        photo_right = right - sum(x > cx + 30 for x in paper)
+        photo_left = left + sum(x < cx - 30 for x in paper)
+        width = photo_right - photo_left + 1
+        assert page < width < page + 20, f"expected a photo just wider than a {page}px page: {width}"
+        to_fold = photo_right + 1 - fold
+
+        def is_shaded_paper(pixel):
+            return pixel[0] > 150 and max(pixel) - min(pixel) < 12
+
+        xdo("mousedown", 1)
+        slide(cx, cx - to_fold + 3, cy)
+        caught = Strip(desk, shot)
+        assert caught.fold_lit, "the fold didn't light up with the right edge 3px away"
+        at = caught.at
+        assert all(is_paper(at(x, cy)) for x in range(fold + 25, right + 1)), (
+            "the right page should be bare")
+        assert all(is_shaded_paper(at(x, cy)) for x in range(fold + 2, fold + 25)), (
+            "the photo runs past the fold")
+        assert not any(is_paper(at(x, cy)) for x in range(left, fold - 25)), (
+            "the photo should cover the left page")
+        sliver = sum(tuple(at(x, cy)) != DESK for x in range(left - 30, left))
+        assert abs(sliver - (width - page)) <= 1, (
+            f"{sliver}px hangs off the left edge, expected {width - page}")
+
+        slide(cx - to_fold + 3, cx - to_fold + 3 + sliver - 6, cy)
+        flush = Strip(desk, shot)
+        assert not flush.fold_lit, "a paper-edge catch should leave the fold unlit"
+        at = flush.at
+        assert all(tuple(at(x, cy)) == DESK for x in range(left - 30, left - 6)), (
+            "the left edge should have caught the paper's edge")
+        assert not is_paper(at(left + 1, cy)), "the left edge should have caught the paper's edge"
+        xdo("mouseup", 1)
+        desk.quit()
+
+
 def check_page_is_clear(tmp):
     """Nothing is drawn on the paper but the photo and the fold. A flat grey
     photo makes that plain: every pixel of the spread is that grey, apart
@@ -232,6 +335,8 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         check_strip(tmp)
         check_page_is_clear(tmp)
+        check_centre_catches_fold(tmp)
+        check_edge_catches_fold(tmp)
 
     with Desk("fixtures/portrait.png") as desk:
         cx, cy = desk.cx, desk.cy

@@ -31,8 +31,10 @@ typedef struct {
     guint rebuild_id;
 
     gboolean dragging;
-    double drag_x, drag_y;
+    double drag_x, drag_y; /* where the button went down */
+    double drag_to_x, drag_to_y;
     Placement drag_start;
+    Catch caught; /* what the photo is caught on while it is dragged */
 
     /* Rows of the readout strip, as offsets from its top; sized to the font. */
     struct {
@@ -53,10 +55,12 @@ static const GdkRGBA CROPPED = {1.0, 0.70, 0.26, 1};
 static const GdkRGBA BARE = {0.50, 0.76, 1.0, 1};
 static const GdkRGBA STRIP = {0.105, 0.108, 0.12, 1};
 static const GdkRGBA WARNING = {1.0, 0.36, 0.36, 1};
+static const GdkRGBA CAUGHT = {0.38, 1.0, 0.72, 1};
 
 #define HINT_MARKUP                                                                  \
     "<small>Drag to slide the photo  \xC2\xB7  Scroll to resize  \xC2\xB7  "            \
-    "Shift-drag keeps it level  \xC2\xB7  Arrow keys nudge</small>"
+    "Shift-drag keeps it level  \xC2\xB7  Alt-drag ignores catches  \xC2\xB7  "         \
+    "Arrow keys nudge</small>"
 
 static int markup_height(App *a, const char *markup)
 {
@@ -285,6 +289,54 @@ static void draw_photo(App *a, cairo_t *cr, const View *v, int W, int H)
     cairo_restore(cr);
 }
 
+/* While the photo is caught on the fold, the fold lights up along its whole
+ * length and carries a mark at the point that took: a diamond at the
+ * photo's centre, or an arrowhead at the middle of the caught edge,
+ * pointing into the photo. Paper-edge catches leave the fold as it is. */
+static void draw_fold_catch(App *a, cairo_t *cr, const View *v)
+{
+    if (a->caught != CATCH_FOLD_CENTRE && a->caught != CATCH_FOLD_LEFT_EDGE &&
+        a->caught != CATCH_FOLD_RIGHT_EDGE)
+        return;
+
+    double fx = v->sx + v->sw / 2, top = v->sy, bottom = v->sy + v->sh;
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_BUTT);
+    cairo_move_to(cr, fx, top - 20);
+    cairo_line_to(cr, fx, bottom + 20);
+    cairo_set_source_rgba(cr, 0, 0, 0, 0.6);
+    cairo_set_line_width(cr, 4);
+    cairo_stroke_preserve(cr);
+    set_rgba(cr, CAUGHT, 1);
+    cairo_set_line_width(cr, 2);
+    cairo_stroke(cr);
+
+    Rect r = placement_rect(a->place, a->aspect, &a->page);
+    double y0 = v->sy + r.y0 * v->scale, y1 = v->sy + r.y1 * v->scale;
+    if (a->caught != CATCH_FOLD_CENTRE) {
+        y0 = MAX(y0, top);
+        y1 = MIN(y1, bottom);
+    }
+    double y = round(CLAMP((y0 + y1) / 2, top + 10, bottom - 10));
+
+    if (a->caught == CATCH_FOLD_CENTRE) {
+        cairo_move_to(cr, fx, y - 8);
+        cairo_line_to(cr, fx + 8, y);
+        cairo_line_to(cr, fx, y + 8);
+        cairo_line_to(cr, fx - 8, y);
+    } else {
+        double into = a->caught == CATCH_FOLD_LEFT_EDGE ? 11 : -11;
+        cairo_move_to(cr, fx, y - 8);
+        cairo_line_to(cr, fx + into, y);
+        cairo_line_to(cr, fx, y + 8);
+    }
+    cairo_close_path(cr);
+    set_rgba(cr, CAUGHT, 1);
+    cairo_fill_preserve(cr);
+    cairo_set_source_rgba(cr, 0, 0, 0, 0.6);
+    cairo_set_line_width(cr, 1);
+    cairo_stroke(cr);
+}
+
 static void draw_fold(App *a, cairo_t *cr, const View *v)
 {
     double fx = v->sx + v->sw / 2;
@@ -318,6 +370,9 @@ static void draw_fold(App *a, cairo_t *cr, const View *v)
     cairo_move_to(cr, fx, v->sy + v->sh + 5);
     cairo_line_to(cr, fx, v->sy + v->sh + 18);
     cairo_stroke(cr);
+
+    if (a->src && a->dragging)
+        draw_fold_catch(a, cr, v);
 
     /* Named above the paper, unless the photo's overhang is there to be seen. */
     PangoLayout *layout = gtk_widget_create_pango_layout(a->canvas, "fold");
@@ -707,25 +762,21 @@ static void on_drop(GtkWidget *w, GdkDragContext *ctx, int x, int y, GtkSelectio
 
 /* ---- input ------------------------------------------------------------ */
 
-static gboolean on_press(GtkWidget *w, GdkEventButton *e, App *a)
+static void end_drag(App *a)
 {
-    gtk_widget_grab_focus(w);
-    if (e->button != GDK_BUTTON_PRIMARY || e->type != GDK_BUTTON_PRESS || !a->src)
-        return FALSE;
-    a->dragging = TRUE;
-    a->drag_x = e->x;
-    a->drag_y = e->y;
-    a->drag_start = a->place;
-    set_grab_cursor(a, "grabbing");
-    return TRUE;
+    a->dragging = FALSE;
+    a->caught = CATCH_NONE;
+    set_grab_cursor(a, "grab");
+    gtk_widget_queue_draw(a->canvas);
 }
 
-static gboolean on_motion(GtkWidget *w, GdkEventMotion *e, App *a)
+/* Moves the dragged photo to follow the pointer at (x, y). */
+static void drag_to(App *a, double x, double y, guint state)
 {
-    if (!a->dragging)
-        return FALSE;
-    double dx = e->x - a->drag_x, dy = e->y - a->drag_y;
-    if (e->state & GDK_SHIFT_MASK) {
+    a->drag_to_x = x;
+    a->drag_to_y = y;
+    double dx = x - a->drag_x, dy = y - a->drag_y;
+    if (state & GDK_SHIFT_MASK) {
         if (fabs(dx) >= fabs(dy))
             dy = 0;
         else
@@ -736,10 +787,37 @@ static gboolean on_motion(GtkWidget *w, GdkEventMotion *e, App *a)
     p.cx += dx / v.scale / a->page.h;
     p.cy += dy / v.scale / a->page.h;
 
-    /* A photo edge that comes within a few pixels of a paper edge sticks to
-     * it, so a sideways slide doesn't open a hairline of paper above. */
-    p = placement_snap(p, a->aspect, &a->page, SNAP_PX / v.scale, dx != 0, dy != 0);
+    /* Within a few pixels of the fold or a paper edge the photo catches on
+     * it, unless Alt is held to leave it a hair off. A direction the photo
+     * hasn't been moved in is left where it was, though a catch it already
+     * sits on exactly is still shown. */
+    double reach = SNAP_PX / v.scale, held = 1e-6 * a->page.h;
+    if (state & GDK_MOD1_MASK)
+        reach = held = 0;
+    p = placement_snap(p, a->aspect, &a->page, dx != 0 ? reach : held, dy != 0 ? reach : held,
+                       &a->caught);
     set_placement(a, p);
+}
+
+static gboolean on_press(GtkWidget *w, GdkEventButton *e, App *a)
+{
+    gtk_widget_grab_focus(w);
+    if (e->button != GDK_BUTTON_PRIMARY || e->type != GDK_BUTTON_PRESS || !a->src)
+        return FALSE;
+    a->dragging = TRUE;
+    a->drag_x = a->drag_to_x = e->x;
+    a->drag_y = a->drag_to_y = e->y;
+    a->drag_start = a->place;
+    a->caught = CATCH_NONE;
+    set_grab_cursor(a, "grabbing");
+    return TRUE;
+}
+
+static gboolean on_motion(GtkWidget *w, GdkEventMotion *e, App *a)
+{
+    if (!a->dragging)
+        return FALSE;
+    drag_to(a, e->x, e->y, e->state);
     return TRUE;
 }
 
@@ -747,18 +825,27 @@ static gboolean on_release(GtkWidget *w, GdkEventButton *e, App *a)
 {
     if (e->button != GDK_BUTTON_PRIMARY || !a->dragging)
         return FALSE;
-    a->dragging = FALSE;
-    set_grab_cursor(a, "grab");
+    end_drag(a);
     return TRUE;
 }
 
 static gboolean on_grab_broken(GtkWidget *w, GdkEventGrabBroken *e, App *a)
 {
-    if (a->dragging) {
-        a->dragging = FALSE;
-        set_grab_cursor(a, "grab");
-    }
+    if (a->dragging)
+        end_drag(a);
     return FALSE;
+}
+
+/* Pressing or letting go of Alt in the middle of a drag takes effect at
+ * once, without waiting for the pointer to move. */
+static gboolean on_alt(GtkWidget *w, GdkEventKey *e, App *a)
+{
+    if (!a->dragging || (e->keyval != GDK_KEY_Alt_L && e->keyval != GDK_KEY_Alt_R &&
+                         e->keyval != GDK_KEY_Meta_L && e->keyval != GDK_KEY_Meta_R))
+        return FALSE;
+    guint state = e->type == GDK_KEY_PRESS ? e->state | GDK_MOD1_MASK : e->state & ~GDK_MOD1_MASK;
+    drag_to(a, a->drag_to_x, a->drag_to_y, state);
+    return TRUE;
 }
 
 static gboolean on_scroll(GtkWidget *w, GdkEventScroll *e, App *a)
@@ -891,6 +978,8 @@ static void build_window(App *a, int active_page)
     a->window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_default_size(GTK_WINDOW(a->window), 1100, 820);
     g_signal_connect(a->window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
+    g_signal_connect(a->window, "key-press-event", G_CALLBACK(on_alt), a);
+    g_signal_connect(a->window, "key-release-event", G_CALLBACK(on_alt), a);
     g_signal_connect(a->window, "key-press-event", G_CALLBACK(on_key), a);
 
     a->header = gtk_header_bar_new();

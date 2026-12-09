@@ -142,22 +142,22 @@ static void test_snap(void)
     /* 0.05 in short of flush on the left: pulled flush. */
     Placement near = f;
     near.cx += (over - 0.05) / p.h;
-    Crop c = placement_crop(placement_snap(near, aspect, &p, 0.08, true, true), aspect, &p);
+    Crop c = placement_crop(placement_snap(near, aspect, &p, 0.08, 0.08, NULL), aspect, &p);
     CHECK(NEAR(c.left, 0) && NEAR(c.right, 2 * over));
 
     /* Same on the right, from the bare-paper side. */
     near = f;
     near.cx -= (over + 0.05) / p.h;
-    c = placement_crop(placement_snap(near, aspect, &p, 0.08, true, true), aspect, &p);
+    c = placement_crop(placement_snap(near, aspect, &p, 0.08, 0.08, NULL), aspect, &p);
     CHECK(NEAR(c.right, 0) && NEAR(c.left, 2 * over));
 
     /* Out of reach, or on an axis not asked for: left alone. */
     Placement far = f;
     far.cx += 1.0 / p.h;
     far.cy += 0.05 / p.h;
-    Placement s = placement_snap(far, aspect, &p, 0.08, true, false);
+    Placement s = placement_snap(far, aspect, &p, 0.08, 0, NULL);
     CHECK(NEAR(s.cx, far.cx) && NEAR(s.cy, far.cy));
-    s = placement_snap(far, aspect, &p, 0.08, true, true);
+    s = placement_snap(far, aspect, &p, 0.08, 0.08, NULL);
     CHECK(NEAR(s.cx, far.cx) && NEAR(s.cy, 0));
 }
 
@@ -354,6 +354,130 @@ static void test_low_resolution_threshold(void)
     CHECK(NEAR(placement_ppi(f, 640.0 / 480.0, 640, &hl), ppi));
 }
 
+/* Dragged away from Fill spread and back to within reach, the photo's
+ * centre catches the fold and the two sides read alike again. */
+static void test_centre_catches_fold(void)
+{
+    const char *sizes[] = {"half-letter", "a5", "quarter-letter"};
+    double aspect = 640.0 / 480.0;
+    for (int i = 0; i < 3; i++) {
+        PageSize p = page(sizes[i]);
+        Placement f = placement_fill(aspect, &p);
+        SpreadTrims at_fill = placement_trims(f, aspect, &p);
+        double reach = p.w / 70; /* about 5 px in the default window */
+
+        for (double off = -0.9; off <= 0.9; off += 0.3) {
+            if (fabs(off) < 0.1)
+                continue;
+            Placement back = f;
+            back.cx += 37 * reach / p.h; /* away */
+            back.cx = f.cx + off * reach / p.h; /* and nearly back */
+            back.cy += 0.21;
+
+            Catch caught;
+            Placement s = placement_snap(back, aspect, &p, reach, 0, &caught);
+            CHECK(caught == CATCH_FOLD_CENTRE);
+            CHECK(s.cx == 0 && s.cy == back.cy);
+            SpreadTrims t = placement_trims(s, aspect, &p);
+            CHECK(t.left.cropped == t.right.cropped && t.left.bare == t.right.bare);
+            CHECK(t.left.share == t.right.share);
+            CHECK(t.left.cropped == at_fill.left.cropped && t.right.cropped == at_fill.right.cropped);
+
+            /* With catching suspended it stays the hair off it was left. */
+            Placement loose = placement_snap(back, aspect, &p, 0, 0, &caught);
+            CHECK(caught == CATCH_NONE && loose.cx == back.cx && loose.cy == back.cy);
+            t = placement_trims(loose, aspect, &p);
+            CHECK(!NEAR(t.left.cropped - t.left.bare, t.right.cropped - t.right.bare));
+        }
+    }
+}
+
+/* Shrunk to just wider than one page and slid left until its right edge
+ * catches the fold, the photo sits on the left page: the right page is all
+ * bare paper and the left trim is only the sliver that hangs off. */
+static void test_edge_catches_fold(void)
+{
+    PageSize p = page("half-letter");
+    double aspect = 640.0 / 480.0;
+    Placement f = placement_zoom(placement_fill(aspect, &p), pow(1.08, -9), 0, 0);
+    Rect r = placement_rect(f, aspect, &p);
+    double width = r.x1 - r.x0, sliver = width - p.w;
+    CHECK(sliver > 0 && sliver < 0.2);
+
+    Placement near = f;
+    near.cx -= (width / 2 - 0.05) / p.h; /* right edge 0.05 in right of the fold */
+    Catch caught;
+    Placement s = placement_snap(near, aspect, &p, 0.08, 0, &caught);
+    CHECK(caught == CATCH_FOLD_RIGHT_EDGE);
+    r = placement_rect(s, aspect, &p);
+    CHECK(NEAR(r.x1, p.w));
+
+    SpreadTrims t = placement_trims(s, aspect, &p);
+    CHECK(NEAR(t.left.cropped, sliver) && t.left.bare == 0);
+    CHECK(NEAR(t.left.share, sliver / width));
+    CHECK(t.right.cropped == 0 && NEAR(t.right.bare, p.w));
+
+    /* And the other way round, onto the right page. */
+    near = f;
+    near.cx += (width / 2 + 0.05) / p.h;
+    s = placement_snap(near, aspect, &p, 0.08, 0, &caught);
+    CHECK(caught == CATCH_FOLD_LEFT_EDGE);
+    t = placement_trims(s, aspect, &p);
+    CHECK(NEAR(t.right.cropped, sliver) && t.left.cropped == 0 && NEAR(t.left.bare, p.w));
+
+    /* Out of reach of everything: nothing takes. */
+    near = f;
+    near.cx -= 0.15;
+    s = placement_snap(near, aspect, &p, 0.08, 0.08, &caught);
+    CHECK(caught == CATCH_NONE && s.cx == near.cx);
+}
+
+/* The nearest line wins; of two equally near, the fold beats a paper edge
+ * and the photo's centre beats its edge. */
+static void test_catch_precedence(void)
+{
+    PageSize p = page("half-letter");
+    Catch caught;
+
+    /* A photo 0.06 in wider than the spread: its centre is within reach of
+     * the fold and its left edge within reach of the paper's left edge. */
+    double aspect = 11.06 / 8.5;
+    Placement f = placement_fill(aspect, &p);
+    Placement q = f;
+    q.cx = 0.01 / p.h; /* 0.01 from centred, 0.02 from flush left */
+    Placement s = placement_snap(q, aspect, &p, 0.08, 0, &caught);
+    CHECK(caught == CATCH_FOLD_CENTRE && s.cx == 0);
+    q.cx = 0.02 / p.h; /* 0.02 from centred, 0.01 from flush left */
+    s = placement_snap(q, aspect, &p, 0.08, 0, &caught);
+    CHECK(caught == CATCH_PAPER_LEFT && NEAR(placement_crop(s, aspect, &p).left, 0));
+    q.cx = 0.015 / p.h; /* equally near: the fold */
+    s = placement_snap(q, aspect, &p, 0.08, 0, &caught);
+    CHECK(caught == CATCH_FOLD_CENTRE && s.cx == 0);
+
+    /* A photo exactly as wide as the spread is centred and flush at once;
+     * it is the fold that reports the catch. */
+    PageSize a5 = page("a5");
+    f = placement_fill(640.0 / 480.0, &a5);
+    s = placement_snap(f, 640.0 / 480.0, &a5, 2, 0, &caught);
+    CHECK(caught == CATCH_FOLD_CENTRE && s.cx == 0);
+    Crop c = placement_crop(s, 640.0 / 480.0, &a5);
+    CHECK(NEAR(c.left, 0) && NEAR(c.right, 0));
+
+    /* A sliver of a photo, 0.1 in wide, so that its centre and an edge are
+     * both within reach of the fold. */
+    aspect = 0.1 / 8.5;
+    Placement thin = {0, 0, 1};
+    thin.cx = 0.02 / p.h; /* centre 0.02 off, left edge 0.03 off the other way */
+    s = placement_snap(thin, aspect, &p, 0.08, 0, &caught);
+    CHECK(caught == CATCH_FOLD_CENTRE);
+    thin.cx = 0.04 / p.h; /* centre 0.04 off, left edge 0.01 */
+    s = placement_snap(thin, aspect, &p, 0.08, 0, &caught);
+    CHECK(caught == CATCH_FOLD_LEFT_EDGE && NEAR(placement_rect(s, aspect, &p).x0, p.w));
+    thin.cx = 0.025 / p.h; /* equally near: the centre */
+    s = placement_snap(thin, aspect, &p, 0.08, 0, &caught);
+    CHECK(caught == CATCH_FOLD_CENTRE && s.cx == 0);
+}
+
 static void test_lengths(void)
 {
     PageSize in = page("half-letter"), mm = page("a5");
@@ -379,6 +503,9 @@ int main(void)
     test_zoom_keeps_anchor();
     test_clamp();
     test_snap();
+    test_centre_catches_fold();
+    test_edge_catches_fold();
+    test_catch_precedence();
     test_trims_vertical();
     test_shares_use_their_own_axis();
     test_pixel_count_moves_only_resolution();
